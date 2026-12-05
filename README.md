@@ -14,6 +14,7 @@ Built by [BWORLDS](https://www.bworlds.co) -- the production team for AI app bui
 | 4 | [Would you know if it breaks?](https://github.com/vulk-corp/audit-monitoring) | Error handling, monitoring, uptime alerts, backups, version control | `vulk-corp/audit-monitoring` |
 | 5 | [Are you legally covered to sell your app?](https://github.com/vulk-corp/audit-legal) | Privacy policy, code ownership, copyleft dependencies | `vulk-corp/audit-legal` |
 | 6 | [Is your codebase a mess?](https://github.com/vulk-corp/audit-code-quality) | File sizes, god components, duplicated logic, naming, structure | `vulk-corp/audit-code-quality` |
+| 7 | [Is your encryption ready for post-quantum?](https://github.com/vulk-corp/audit-post-quantum) | Key exchange, certificate chains and browser deadlines, tokens and signatures, data encrypted to a key pair, ability to change | `vulk-corp/audit-post-quantum` |
 
 ## Import into Lovable
 
