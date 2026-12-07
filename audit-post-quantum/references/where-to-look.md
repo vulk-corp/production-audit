@@ -56,10 +56,14 @@ For each place, the same four questions apply: what does it protect and for how 
 ## Where a check silently does not happen
 
 - An HTTP or socket client with certificate verification switched off, sometimes only in one environment
+- A headless browser or a scraping library told to ignore certificate errors, by an option, a launch flag, or the library's own default. The option and the flag can disagree: read both
 - A database driver left on its default: several default to "encrypt if offered" or "encrypt without checking the certificate", and a "require" mode often checks neither the authority nor the name unless a CA file is supplied
 - A server certificate issued by a provider's private authority, with no copy of that authority anywhere in the app: nothing could verify it
 - Token verification that accepts the algorithm announced by the token, or skips expiry or audience
+- Single sign-on that verifies the signature of an assertion but not who it was issued for, or whether it was asked for
 - A signature computed and stored but never verified on the way back
+- One connection string read by two libraries that spell the TLS option differently: a fix written into the address reaches one and breaks the other
+- A feature of the app that itself judges someone else's certificate or signature (a monitor, a link checker, a compliance check): its verdict follows its own library's rules, not a browser's
 - An SSH client that accepts any host key, or pins one with an obsolete signature algorithm forced on
 
 ## What makes a change slow
@@ -72,6 +76,10 @@ For each place, the same four questions apply: what does it protect and for how 
 - One key shared by many services, or a rotation that has never been rehearsed
 - Runtimes, base images and libraries that are out of support or pinned far back, and nothing that proposes their updates
 - Several TLS libraries in one deployable unit, of which an upgrade moves only one
+- An upgrade that brings the new algorithm and removes an old one the other end still requires
+- An image tag that nobody rebuilds, or a floating tag that moved without anyone deciding it
+- No lockfile, or one without hashes: the trust store and the cryptography packages are whatever was newest on build day
+- Renewal notes that no longer match the configuration, so that a service keeps serving an old certificate
 - Clients, devices or firmware that cannot be updated, or only slowly
 - Certificates and keys issued by hand, and nobody watching what the served chain looks like
 - Dependence on a partner's timetable

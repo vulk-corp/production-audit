@@ -23,14 +23,24 @@ Usage:
   tls_probe.py example.com api.example.com:8443
   tls_probe.py example.com --on 2027-03-15        # is today's certificate still in service on that date?
   tls_probe.py api.vendor.com --quick             # one single handshake (for hosts that are not yours)
+  tls_probe.py a.example.com b.example.com --flag-ca-key "EC P-256"   # mark the authority keys a rule targets
+  tls_probe.py a.example.com b.example.com c.example.com --quick --summary   # many hosts, one row each
   tls_probe.py db.example.com:5432 --starttls postgres
+  tls_probe.py db.example.com:5432 --starttls postgres --cafile provider-ca.pem   # would verification pass?
+  tls_probe.py standby.host.example --servername api.example.com   # another address that answers for the name
+  tls_probe.py example.com --h3                   # also the HTTP/3 handshake, where the host advertises it
   tls_probe.py --chain-file /path/to/fullchain.pem   # read a certificate file, no network
   tls_probe.py example.com --json
   tls_probe.py example.com --openssl /path/to/openssl
   tls_probe.py example.com --hybrid X25519MLKEM768,SecP384r1MLKEM1024
 
-A full probe makes about ten handshakes per target. Use --quick for services
-the owner does not control.
+A full probe makes about a dozen handshakes per target. Use --quick for services
+the owner does not control. With several targets a summary table closes the
+output, one row per host.
+
+--flag-ca-key takes the key type a dated rule names, as this script prints it
+("EC P-256", "RSA 2048"). It is a text match on the keys of the certificates
+above the leaf, nothing more: the rule itself is yours to read at its source.
 
 Needs Python 3.8+ and an `openssl` binary. Hybrid tests need OpenSSL 3.5 or
 newer (macOS ships LibreSSL as /usr/bin/openssl, which cannot do them).
@@ -45,7 +55,9 @@ import shutil
 import socket
 import subprocess
 import sys
-from datetime import datetime
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
 
 DEFAULT_HYBRID = ["X25519MLKEM768", "SecP256r1MLKEM768", "SecP384r1MLKEM1024"]
 DEFAULT_CLASSICAL = ["X25519", "P-256", "P-384"]
@@ -171,6 +183,63 @@ def handshake(openssl, host, port, sni, groups=None, version=None, starttls=None
     return result
 
 
+def advertises_h3(host, timeout):
+    """True when the host's HTTPS answer names h3 in an alt-svc header, False when it does not, None when unread."""
+    request = urllib.request.Request("https://%s/" % host, headers={"User-Agent": "tls-probe/1.0 (read-only audit)"})
+    try:
+        response = urllib.request.urlopen(request, timeout=timeout)
+    except urllib.error.HTTPError as error:
+        response = error
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+    with response:
+        return "h3" in (response.headers.get("alt-svc") or "").lower()
+
+
+def http3(openssl, host, port, sni, hybrids, classical, timeout, quick=False):
+    """HTTP/3 is a separate handshake over UDP. OpenSSL's QUIC client does not print the group it negotiated, so
+    each family is offered alone and the answer is whether the handshake completes."""
+    result = {"advertised": advertises_h3(host, timeout)}
+    if not result["advertised"]:
+        # Without the header the command hangs or ends on a protocol error, which says nothing about the server.
+        return result
+    if "-quic" not in run([openssl, "s_client", "-help"], timeout=10)[1]:
+        result["error"] = "this openssl has no QUIC client (3.2 or later needed)"
+        return result
+
+    def completes(groups):
+        _, out = run([openssl, "s_client", "-quic", "-alpn", "h3", "-connect", "%s:%s" % (host, port),
+                      "-servername", sni, "-groups", ":".join(groups)], timeout=min(timeout, 12))
+        return bool(re.search(r"New, \S+, Cipher is (?!\(NONE\))", out)) and "ALPN protocol: h3" in out
+
+    result["hybrid_alone"] = {group: completes([group]) for group in hybrids[:1 if quick else None]}
+    if not quick:
+        result["classical_alone"] = completes(classical)
+    return result
+
+
+def validates(openssl, host, port, sni, cafile, starttls=None, timeout=15):
+    """Would a client that trusts only this CA file, and checks the name, accept the server?"""
+    cmd = [openssl, "s_client", "-connect", "%s:%s" % (host, port), "-servername", sni, "-CAfile", cafile]
+    if "libressl" not in run([openssl, "version"], timeout=5)[1].lower():
+        cmd += ["-verify_hostname", sni]
+    if starttls:
+        cmd += ["-starttls", starttls]
+    _, out = run(cmd, timeout=timeout)
+    code = re.search(r"Verify return code: (\d+) \(([^)]*)\)", out)
+    if not code:
+        return {"file": cafile, "ok": None, "detail": "no verification result (handshake did not complete)"}
+    result = {"file": cafile, "ok": code.group(1) == "0", "detail": code.group(2)}
+    if result["ok"] and "-verify_hostname" in cmd:
+        # Some runtimes verify more strictly than OpenSSL's default (Python 3.13's default context does):
+        # a private authority's chain can pass here and still be refused there.
+        _, strict_out = run(cmd + ["-x509_strict"], timeout=timeout)
+        strict = re.search(r"Verify return code: (\d+) \(([^)]*)\)", strict_out)
+        if strict:
+            result["strict_ok"], result["strict_detail"] = strict.group(1) == "0", strict.group(2)
+    return result
+
+
 def normalise_group(temp_key):
     """'X25519, 253 bits' -> 'X25519'; 'ECDH, prime256v1, 256 bits' -> 'P-256'."""
     parts = [p.strip() for p in temp_key.split(",")]
@@ -215,6 +284,7 @@ def describe_cert(openssl, pem):
     start, end = first(r"notBefore=([^\n]+)"), first(r"notAfter=([^\n]+)")
     start_dt, end_dt = (parse_date(start) if start else None), (parse_date(end) if end else None)
     names = first(r"Subject Alternative Name:[^\n]*\n\s*([^\n]+)")
+    usage = first(r"X509v3 Extended Key Usage:[^\n]*\n\s*([^\n]+)")
     return {
         "subject": first(r"subject=\s*([^\n]+)"),
         "issuer": first(r"issuer=\s*([^\n]+)"),
@@ -222,10 +292,11 @@ def describe_cert(openssl, pem):
         "signature_algorithm": first(r"Signature Algorithm: ([^\n]+)"),
         "is_ca": bool(re.search(r"CA:TRUE", text)),
         "names": [n.strip().replace("DNS:", "") for n in names.split(",")] if names else [],
+        "usages": [u.strip().replace("TLS Web ", "").lower() for u in usage.split(",")] if usage else [],
         "not_before": start_dt.strftime("%Y-%m-%d") if start_dt else start,
         "not_after": end_dt.strftime("%Y-%m-%d") if end_dt else end,
         "lifetime_days": (end_dt - start_dt).days if start_dt and end_dt else None,
-        "days_left": (end_dt - datetime.utcnow()).days if end_dt else None,
+        "days_left": (end_dt.date() - datetime.now(timezone.utc).date()).days if end_dt else None,
     }
 
 
@@ -248,18 +319,22 @@ def split_target(target, starttls):
     return host, port or ("5432" if starttls == "postgres" else "443")
 
 
-def probe(target, chosen, hybrid, classical, starttls, timeout, quick=False):
+def probe(target, chosen, hybrid, classical, starttls, timeout, quick=False, servername=None, cafile=None,
+          h3=False):
     host, port = split_target(target, starttls)
+    sni = servername or host
     openssl = chosen["path"]
     can_hybrid = chosen["speaks_mlkem"]
     known = set(chosen["known_groups"])
     usable = [g for g in hybrid if not known or g in known] if can_hybrid else []
     report = {"target": "%s:%s" % (host, port), "starttls": starttls, "notes": [], "quick": quick}
+    if servername:
+        report["servername"] = servername
 
     def shake(**kwargs):
-        res = handshake(openssl, host, port, host, starttls=starttls, timeout=timeout, **kwargs)
+        res = handshake(openssl, host, port, sni, starttls=starttls, timeout=timeout, **kwargs)
         if not res["ok"] and not res.get("refused"):
-            res = handshake(openssl, host, port, host, starttls=starttls, timeout=timeout, **kwargs)
+            res = handshake(openssl, host, port, sni, starttls=starttls, timeout=timeout, **kwargs)
         return res
 
     def outcome(res):
@@ -277,6 +352,10 @@ def probe(target, chosen, hybrid, classical, starttls, timeout, quick=False):
     report["reachable"] = True
     report["default_handshake"] = {k: v for k, v in base.items() if k != "pems"}
     report["chain"] = [describe_cert(openssl, pem) for pem in base.get("pems", [])]
+    if cafile:
+        report["validates_against"] = validates(openssl, host, port, sni, cafile, starttls, timeout)
+    if h3 and not starttls:
+        report["http3"] = http3(openssl, host, port, sni, usable, classical, timeout, quick)
 
     key = {}
     if usable:
@@ -308,6 +387,10 @@ def probe(target, chosen, hybrid, classical, starttls, timeout, quick=False):
             key["hybrids not accepted"] = ", ".join(declined) + (
                 " (normal: one accepted hybrid is enough)" if accepted else "")
     report["hybrids_accepted"], report["hybrids_declined"] = accepted, declined
+    # A server limited to one classical group (a single-curve setting) shows here, not in the fallback above.
+    alone = [group for group in classical if shake(groups=[group])["ok"]]
+    key["classical groups accepted when offered alone"] = ", ".join(alone) or "none"
+    report["classical_accepted"] = alone
 
     # A server can hold several certificates and choose by what the client offers.
     report["other_chains"] = {}
@@ -326,27 +409,68 @@ def probe(target, chosen, hybrid, classical, starttls, timeout, quick=False):
     return report
 
 
-def chain_summary(chain, on_date=None):
-    """Two or three plain lines: the leaf, the authority keys above it, and a date check."""
+def flagged_authorities(chain, flags):
+    """Names of the certificates above the leaf whose key matches one of the flagged key types."""
+    wanted = [f.lower().replace(" ", "") for f in flags or []]
+    return [short_name(c["subject"]) for c in chain[1:]
+            if any(w in c["key"].lower().replace(" ", "") for w in wanted)]
+
+
+def expiry_versus(leaf, on_date):
+    """'expired', 'valid' or None when the dates cannot be compared."""
+    try:
+        before = datetime.strptime(leaf["not_after"], "%Y-%m-%d") < datetime.strptime(on_date, "%Y-%m-%d")
+        return "expired" if before else "valid"
+    except (TypeError, ValueError):
+        return None
+
+
+def issued_from(on_date, lifetime_days):
+    """Earliest issue date of a certificate of that lifetime still in service on the date, or None."""
+    try:
+        return (datetime.strptime(on_date, "%Y-%m-%d") - timedelta(days=int(lifetime_days))).strftime("%Y-%m-%d")
+    except (TypeError, ValueError):
+        return None
+
+
+def chain_summary(chain, on_date=None, flags=None):
+    """A few plain lines: the leaf, the authority keys above it, a date check, and any flagged key."""
     if not chain:
         return ["no certificate was read"]
     leaf, lines = chain[0], []
     names = ", ".join(leaf["names"][:3]) + (" and %d more" % (len(leaf["names"]) - 3) if len(leaf["names"]) > 3 else "")
     left = " (%s days left)" % leaf["days_left"] if leaf.get("days_left") is not None else ""
     life = ", issued for %s days" % leaf["lifetime_days"] if leaf.get("lifetime_days") is not None else ""
-    lines.append("leaf: key %s%s, expires %s%s%s" % (leaf["key"], " for " + names if names else "",
-                                                     leaf["not_after"], left, life))
+    usable = ""
+    if leaf.get("usages"):
+        usable = ", usable for %s%s" % (" and ".join(leaf["usages"]), " only" if len(leaf["usages"]) == 1 else "")
+    lines.append("leaf: key %s%s, expires %s%s%s%s" % (leaf["key"], " for " + names if names else "",
+                                                       leaf["not_after"], left, life, usable))
     above = ["%s = %s" % (short_name(c["subject"]), c["key"]) for c in chain[1:]]
     lines.append("authority keys above it, as served: " + ("; ".join(above) if above else
                  "none sent (only the leaf was served)"))
+    state = expiry_versus(leaf, on_date) if on_date else None
     if on_date:
-        try:
-            expired = datetime.strptime(leaf["not_after"], "%Y-%m-%d") < datetime.strptime(on_date, "%Y-%m-%d")
-            lines.append("on %s: %s" % (on_date, (
-                "this certificate will have expired, so the one in service then has not been issued yet"
-                if expired else "this certificate is still valid, so it will be in service unless replaced")))
-        except (TypeError, ValueError):
-            lines.append("on %s: could not compare dates" % on_date)
+        lines.append("on %s: %s" % (on_date, {
+            "expired": "this certificate will have expired, so the one in service then has not been issued yet",
+            "valid": "this certificate is still valid, so it will be in service unless replaced",
+        }.get(state, "could not compare dates")))
+        earliest = issued_from(on_date, leaf.get("lifetime_days"))
+        if state == "expired" and earliest:
+            lines.append("  a certificate issued for %s days is in service on %s only if issued on or after %s: "
+                         "a renewal made earlier expires before that date too"
+                         % (leaf["lifetime_days"], on_date, earliest))
+    if flags:
+        hits = flagged_authorities(chain, flags)
+        wanted = " or ".join(flags)
+        if hits:
+            lines.append("FLAGGED: authority key of type %s in this chain: %s%s" % (wanted, ", ".join(hits), {
+                "expired": ". This certificate expires before %s: read the chain again after it renews, "
+                           "and the new expiry with it" % on_date,
+                "valid": ". This certificate is still in service on %s" % on_date,
+            }.get(state, "")))
+        else:
+            lines.append("no authority key of type %s in this chain" % wanted)
     return lines
 
 
@@ -362,8 +486,48 @@ def chain_lines(chain):
     return lines
 
 
-def render(report, on_date=None):
-    lines = ["== %s%s" % (report["target"], " (starttls %s)" % report["starttls"] if report.get("starttls") else "")]
+def summary_table(reports, on_date=None, flags=None):
+    """One row per reachable host: what a current client negotiates and the chain it is served."""
+    rows = []
+    for report in reports:
+        if not report.get("reachable"):
+            rows.append([report["target"], "not reachable", "", "", "", "", ""])
+            continue
+        chain = report.get("chain") or []
+        leaf = chain[0] if chain else {}
+        exchange = report["key_establishment"].get("modern client (hybrid offered first)", "not tested")
+        above = "; ".join("%s %s" % (short_name(c["subject"]), c["key"]) for c in chain[1:]) or "none sent"
+        state = {"expired": "expired by then", "valid": "still valid"}.get(
+            expiry_versus(leaf, on_date) if on_date and leaf else None, "")
+        hits = ", ".join(flagged_authorities(chain, flags)) if flags else ""
+        rows.append([report["target"], exchange, leaf.get("key", "?"), above, leaf.get("not_after", "?"),
+                     state, hits or ("-" if flags else "")])
+    head = ["host", "key exchange", "leaf key", "authority keys above it", "leaf expires",
+            "on %s" % on_date if on_date else "", "flagged" if flags else ""]
+    keep = [i for i, title in enumerate(head) if title]
+    widths = [max(len(str(r[i])) for r in [head] + rows) for i in keep]
+    lines = ["== summary: the chain served to a current client, one row per host"]
+    for row in [head] + rows:
+        lines.append("   " + "  ".join(str(row[i]).ljust(w) for i, w in zip(keep, widths)).rstrip())
+    if flags:
+        lines.append("   flagged = an authority key of that type is in the chain served to this client. A browser's "
+                     "rule binds what a browser opens: for a host only a server calls, that server's trust store "
+                     "decides.")
+    if on_date:
+        lifetimes = sorted({r["chain"][0]["lifetime_days"] for r in reports
+                            if r.get("chain") and r["chain"][0].get("lifetime_days") is not None
+                            and expiry_versus(r["chain"][0], on_date) == "expired"})
+        spans = ["%s days: issued on or after %s" % (days, issued_from(on_date, days)) for days in lifetimes]
+        if spans:
+            lines.append("   expired by then = the certificate in service on %s has not been issued yet. "
+                         "To be in service that day, one issued for %s." % (on_date, "; ".join(spans)))
+    return "\n".join(lines)
+
+
+def render(report, on_date=None, flags=None):
+    lines = ["== %s%s%s" % (report["target"],
+                           " asked for %s" % report["servername"] if report.get("servername") else "",
+                           " (starttls %s)" % report["starttls"] if report.get("starttls") else "")]
     if not report.get("reachable"):
         lines.append("   not reachable: %s" % report.get("error"))
         lines += ["   note: %s" % note for note in report.get("notes", [])]
@@ -376,8 +540,34 @@ def render(report, on_date=None):
     lines.append("   key establishment:")
     for label, value in report["key_establishment"].items():
         lines.append("     %-46s -> %s" % (label, value))
-    for line in chain_summary(report["chain"], on_date):
+    quic = report.get("http3")
+    if quic is not None:
+        if quic.get("advertised") is None:
+            lines.append("   HTTP/3: could not read the host's headers, not tried")
+        elif not quic["advertised"]:
+            lines.append("   HTTP/3: not advertised by this host (no alt-svc header naming h3), not tried")
+        elif quic.get("error"):
+            lines.append("   HTTP/3: advertised, not tested: %s" % quic["error"])
+        else:
+            parts = ["%s offered alone %s" % (group, "completes" if ok else "does NOT complete")
+                     for group, ok in quic.get("hybrid_alone", {}).items()]
+            if "classical_alone" in quic:
+                parts.append("classical groups alone %s" % ("complete" if quic["classical_alone"] else "do NOT complete"))
+            lines.append("   HTTP/3 (a separate handshake, over UDP): %s" % ("; ".join(parts) or
+                         "advertised, hybrid not testable with this openssl"))
+    for line in chain_summary(report["chain"], on_date, flags):
         lines.append("   %s" % line)
+    check = report.get("validates_against")
+    if check:
+        verdict = {True: "yes (chain and name)", None: "could not tell: %s" % check["detail"]}.get(
+            check["ok"], "NO: %s. A client told to verify with this file would refuse the connection" % check["detail"])
+        lines.append("   validates against %s: %s" % (check["file"], verdict))
+        if check.get("strict_ok") is False:
+            lines.append("     but NOT under strict X.509 checks (%s): a runtime that applies them by default, such "
+                         "as Python 3.13's default context, would refuse this chain. Test with the service's own "
+                         "runtime before tightening" % check["strict_detail"])
+        elif check.get("strict_ok"):
+            lines.append("     and under strict X.509 checks too")
     for label, chain in report.get("other_chains", {}).items():
         lines.append("   a second certificate is served to a client offering %s:" % label)
         for line in chain_summary(chain, on_date)[:2]:
@@ -392,12 +582,12 @@ def render(report, on_date=None):
     return "\n".join(lines)
 
 
-def read_chain_file(openssl, path, on_date):
+def read_chain_file(openssl, path, on_date, flags=None):
     with open(path, "r", errors="replace") as handle:
         pems = PEM.findall(handle.read())
     chain = [describe_cert(openssl, pem) for pem in pems]
     lines = ["== %s (file, %d certificate%s)" % (path, len(chain), "" if len(chain) == 1 else "s")]
-    lines += ["   %s" % line for line in chain_summary(chain, on_date)]
+    lines += ["   %s" % line for line in chain_summary(chain, on_date, flags)]
     lines.append("   certificates in the file, in order:")
     lines += chain_lines(chain)
     lines.append("   note: a file shows what is installed, not what a server sends. The root is usually absent, "
@@ -413,9 +603,21 @@ def main():
                              "for services the owner does not control")
     parser.add_argument("--on", metavar="YYYY-MM-DD",
                         help="say whether the certificate served today is still in service on that date")
+    parser.add_argument("--flag-ca-key", action="append", default=[], metavar="KEYTYPE",
+                        help='mark certificates above the leaf whose key matches, e.g. "EC P-256"; repeatable')
+    parser.add_argument("--summary", action="store_true",
+                        help="print only the closing table, one row per host (useful with many hosts)")
     parser.add_argument("--chain-file", action="append", default=[], metavar="PEM",
                         help="describe the certificates in a local PEM file (no network); repeatable")
     parser.add_argument("--starttls", help="protocol for STARTTLS, e.g. postgres, smtp, imap, mysql, ldap")
+    parser.add_argument("--servername", metavar="NAME",
+                        help="server name to ask for when it differs from the address connected to "
+                             "(a standby edge, an origin behind a CDN)")
+    parser.add_argument("--cafile", metavar="PEM",
+                        help="also say whether a client trusting only this CA file would accept the server: "
+                             "test it before recommending that certificate verification be switched on")
+    parser.add_argument("--h3", action="store_true",
+                        help="also try the HTTP/3 handshake, on hosts whose alt-svc header advertises it")
     parser.add_argument("--openssl", help="path to the openssl binary to use")
     parser.add_argument("--hybrid", default=",".join(DEFAULT_HYBRID), help="comma-separated hybrid groups to test")
     parser.add_argument("--classical", default=",".join(DEFAULT_CLASSICAL), help="comma-separated classical groups")
@@ -431,11 +633,17 @@ def main():
         return 2
     hybrid = [g for g in args.hybrid.split(",") if g]
     classical = [g for g in args.classical.split(",") if g]
-    files = [read_chain_file(chosen["path"], path, args.on) for path in args.chain_file]
-    reports = [probe(t, chosen, hybrid, classical, args.starttls, args.timeout, args.quick) for t in args.targets]
+    flags = args.flag_ca_key
+    files = [read_chain_file(chosen["path"], path, args.on, flags) for path in args.chain_file]
+    reports = [probe(t, chosen, hybrid, classical, args.starttls, args.timeout, args.quick, args.servername,
+                     args.cafile, args.h3) for t in args.targets]
 
     prober = {"openssl": chosen["path"], "version": chosen["version"], "can_test_hybrid": chosen["speaks_mlkem"],
               "other_openssl_found": [f["path"] + " (" + f["version"] + ")" for f in found if f is not chosen]}
+    if flags:
+        for item in reports + [f[0] for f in files]:
+            if item.get("chain"):
+                item["flagged_authority_keys"] = flagged_authorities(item["chain"], flags)
     if args.json:
         print(json.dumps({"prober": prober, "results": reports, "files": [f[0] for f in files]}, indent=2))
         return 0
@@ -447,8 +655,13 @@ def main():
         print()
         print(text)
     for report in reports:
+        if args.summary:
+            continue
         print()
-        print(render(report, args.on))
+        print(render(report, args.on, flags))
+    if len(reports) > 1 or (reports and args.summary):
+        print()
+        print(summary_table(reports, args.on, flags))
     return 0
 
 
